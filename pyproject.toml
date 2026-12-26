@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dory2"
+version = "0.1.0"
+description = "PyTorch implementation of the Dory 2.0 looped hybrid language model"
+requires-python = ">=3.9"
+dependencies = [
+    "torch>=2.1",
+]
+
+[project.optional-dependencies]
+hf = [
+    "huggingface_hub>=0.23",
+    "safetensors>=0.4",
+    "tokenizers>=0.15",
+    "transformers>=4.40",
+]
+test = [
+    "pytest>=8",
+    "safetensors>=0.4",
+]
+
+[tool.setuptools]
+packages = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
