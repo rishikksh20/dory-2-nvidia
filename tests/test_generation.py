@@ -270,3 +270,45 @@ def test_generate_ignores_left_and_right_padding(use_cache):
         assert torch.equal(actual[row, -4:], expected[-4:])
     with pytest.raises(ValueError, match="attention_mask"):
         model.generate([0, 0], attention_mask=[0, 0])
+
+
+def test_generation_reuses_decode_conditioning_only_within_one_request():
+    model = build_tiny_model(seed=23).eval()
+    calls = []
+    head_inputs = []
+    model.model.loop_conditioner.register_forward_hook(
+        lambda module, args, output: calls.append(args)
+    )
+    model.lm_head.register_forward_pre_hook(
+        lambda module, args: head_inputs.append(args[0].shape)
+    )
+    ids = torch.tensor([[1, 2, 3], [4, 5, 0]])
+    for budgets in ([1, 3], [4, 2]):
+        model.generate(ids, attention_mask=ids.ne(0), loop_counts=budgets,
+                       max_new_tokens=5, eos_token_id=[])
+    # One full table for prefill and one for decode per request.
+    assert len(calls) == 4 * len(model.model.loop_table)
+    assert head_inputs == [(2, 1, model.config.hidden_size)] * 10
+    # Regular forward passes must still return all logits and gradients.
+    output = model(ids, labels=ids, use_cache=False)
+    assert output.logits.shape == (2, 3, model.config.vocab_size)
+    output.loss.backward()
+    assert model.model.loop_conditioner.mlp[0].weight.grad is not None
+
+
+def test_decode_conditioning_matches_regular_forward_with_padding():
+    model = build_tiny_model(seed=55, std=0.13).eval()
+    ids = torch.tensor([[0, 1, 2], [3, 4, 0]])
+    counts = torch.tensor([[1, 3, 2], [3, 1, 4]])
+    mask = ids.ne(0)
+    with torch.no_grad():
+        plan = model.model._prepare_decode(torch.tensor([[2], [1]]), 3)
+        caches = [
+            model(ids, attention_mask=mask, loop_counts=counts, use_cache=True).cache
+            for _ in range(2)
+        ]
+        for token in (7, 12, 16):
+            step = torch.full((2, 1), token)
+            expected = model(step, cache=caches[0], loop_counts=[2, 1], num_loops=3)
+            actual = model(step, cache=caches[1], _decode_plan=plan)
+            torch.testing.assert_close(actual.logits, expected.logits, rtol=0, atol=0)

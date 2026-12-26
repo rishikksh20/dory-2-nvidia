@@ -7,3 +7,5 @@ build/
 *.safetensors
 *.bin
 src/__pycache__/
+runs
+results

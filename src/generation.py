@@ -126,6 +126,7 @@ class Dory2GenerationMixin:
             loop_counts, num_loops, batch_size, prompt_len, device, mask
         )
         decode_counts = counts_initial[:, -1:].contiguous()
+        last = torch.full((batch_size,), prompt_len - 1, dtype=torch.long, device=device)
         if mask is not None:
             if not mask.any(dim=1).all():
                 raise ValueError("attention_mask must include a token in every prompt")
@@ -137,12 +138,14 @@ class Dory2GenerationMixin:
         finished = torch.zeros(batch_size, dtype=torch.bool, device=device)
         cache: Optional[Dory2Cache] = Dory2Cache(config) if use_cache else None
 
+        decode_plan = None
         for step in range(max_new_tokens):
             if use_cache:
                 if step == 0:
                     output = self(
                         input_ids=sequences,
                         attention_mask=mask,
+                        _logit_positions=last,
                         past_key_values=cache,
                         loop_counts=counts_initial,
                         num_loops=resolved_num_loops,
@@ -150,8 +153,11 @@ class Dory2GenerationMixin:
                     )
                     cache = output.past_key_values
                 else:
+                    if decode_plan is None:
+                        decode_plan = model._prepare_decode(decode_counts, resolved_num_loops)
                     output = self(
                         input_ids=sequences[:, -1:],
+                        _decode_plan=decode_plan,
                         past_key_values=cache,
                         loop_counts=decode_counts,
                         num_loops=resolved_num_loops,
@@ -162,14 +168,12 @@ class Dory2GenerationMixin:
                 output = self(
                     input_ids=sequences,
                     attention_mask=mask,
+                    _logit_positions=last,
                     loop_counts=sequence_counts,
                     num_loops=resolved_num_loops,
                     use_cache=False,
                 )
-            if step == 0 and mask is not None:
-                logits = output.logits[torch.arange(batch_size, device=device), last].float()
-            else:
-                logits = output.logits[:, -1, :].float()
+            logits = output.logits[:, -1, :].float()
             if step < min_new_tokens and eos_set:
                 for token_id in eos_set:
                     if 0 <= token_id < logits.shape[-1]:
@@ -182,7 +186,7 @@ class Dory2GenerationMixin:
                 top_p=top_p,
                 generator=generator,
             )
-            if finished.any():
+            if step and batch_size > 1 and eos_set:
                 next_token = torch.where(
                     finished,
                     torch.full_like(next_token, int(pad_token_id)),
@@ -197,12 +201,15 @@ class Dory2GenerationMixin:
                 finished = finished | is_eos
             sequences = torch.cat([sequences, next_token.unsqueeze(1)], dim=1)
             if not use_cache:
+                # The next token is appended after any right padding.
+                if step == 0:
+                    last = torch.full_like(last, -1)
                 if mask is not None:
                     mask = torch.cat((mask, mask.new_ones((batch_size, 1))), dim=1)
                 sequence_counts = torch.cat(
                     [sequence_counts, decode_counts], dim=1
                 )
-            if bool(finished.all()):
+            if eos_set and bool(finished.all()):
                 break
 
         if squeeze_batch:

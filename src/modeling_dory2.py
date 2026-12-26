@@ -46,6 +46,15 @@ class Dory2CausalLMOutput:
         return self.past_key_values
 
 
+@dataclass
+class _DecodePlan:
+    """Conditioning for the fixed per-row budgets of a single generate call."""
+
+    active: Tuple[torch.Tensor, ...]
+    seams: Tuple[Dory2SeamVectors, ...]
+    layers: Dict[Tuple[int, int], Dory2SublayerVectors]
+
+
 class Dory2DecoderLayer(nn.Module):
     def __init__(self, config: Dory2Config, layer_idx: int) -> None:
         super().__init__()
@@ -269,6 +278,25 @@ class Dory2Model(nn.Module):
         flat = table.index_select(0, rows.reshape(-1))
         return flat.view(*rows.shape, table.shape[-1])
 
+    def _prepare_decode(self, counts: torch.Tensor, num_loops: int) -> _DecodePlan:
+        # Generation already validated the budgets. The last valid prompt
+        # token determines each row's budget for all subsequent tokens.
+        table = self._compute_condition_table()
+        counts = counts.to(table.device)
+        base = self.loop_table.offset_table(device=table.device)[counts]
+        active, seams, layers = [], [], {}
+        for step in range(num_loops):
+            active.append(counts > step)
+            rows = base + torch.clamp(counts - 1, max=step)
+            cond = self._gather_condition_rows(table, rows)
+            seams.append(self.loop_seam.vectors(cond, step))
+            for idx in self.config.recurrent_layer_indices:
+                layers[step, idx] = self.layers[idx].loop_conditioning.vectors(cond)
+        cond = self._gather_condition_rows(table, base + counts)
+        for idx in self.config.output_layer_indices:
+            layers[0, idx] = self.layers[idx].loop_conditioning.vectors(cond)
+        return _DecodePlan(tuple(active), tuple(seams), layers)
+
     def forward(
         self,
         input_ids: Optional[torch.Tensor] = None,
@@ -281,6 +309,7 @@ class Dory2Model(nn.Module):
         loop_counts=None,
         num_loops: Optional[int] = None,
         return_dict: Optional[bool] = None,
+        _decode_plan: Optional[_DecodePlan] = None,
         **kwargs: Any,
     ):
         if return_dict is None:
@@ -326,9 +355,12 @@ class Dory2Model(nn.Module):
         )
         if mask is not None and mask.all():
             mask = None
-        normalized_counts, resolved_num_loops = self._loop_plan(
-            loop_counts, num_loops, batch, seq_len, device, mask
-        )
+        if _decode_plan is None:
+            normalized_counts, resolved_num_loops = self._loop_plan(
+                loop_counts, num_loops, batch, seq_len, device, mask
+            )
+        else:
+            resolved_num_loops = len(_decode_plan.active)
         # A temporary cache carries the mask to both kinds of token mixer.
         temporary_cache = cache is None and not use_cache and mask is not None
         if cache is None and (use_cache or temporary_cache):
@@ -336,10 +368,11 @@ class Dory2Model(nn.Module):
         if cache is not None:
             cache.start_chunk(batch, seq_len, mask)
 
-        condition_table = self._compute_condition_table()
-        offsets = self.loop_table.offset_table(device=device)
-        base_rows = offsets[normalized_counts]
-        output_rows = base_rows + normalized_counts
+        if _decode_plan is None:
+            condition_table = self._compute_condition_table()
+            offsets = self.loop_table.offset_table(device=device)
+            base_rows = offsets[normalized_counts]
+            output_rows = base_rows + normalized_counts
 
         for layer_idx in self.config.input_layer_indices:
             hidden_states = self.layers[layer_idx](
@@ -352,22 +385,24 @@ class Dory2Model(nn.Module):
         state = hidden_states
 
         for loop_idx in range(resolved_num_loops):
-            active = normalized_counts > loop_idx
-            inside_step = torch.clamp(
-                normalized_counts - 1, max=loop_idx
-            )
-            loop_rows = base_rows + inside_step
-            cond_vectors = self._gather_condition_rows(
-                condition_table, loop_rows
-            )
-            seam_vectors = self.loop_seam.vectors(cond_vectors, loop_idx)
+            if _decode_plan is None:
+                active = normalized_counts > loop_idx
+                loop_rows = base_rows + torch.clamp(normalized_counts - 1, max=loop_idx)
+                cond_vectors = self._gather_condition_rows(condition_table, loop_rows)
+                seam_vectors = self.loop_seam.vectors(cond_vectors, loop_idx)
+            else:
+                active = _decode_plan.active[loop_idx]
+                seam_vectors = _decode_plan.seams[loop_idx]
             loop_input = state + input_h
             x = loop_input
             if loop_idx > 0:
                 x = self.loop_seam.entry(loop_input, input_h, seam_vectors)
             for layer_idx in self.config.recurrent_layer_indices:
                 layer = self.layers[layer_idx]
-                layer_cond = layer.loop_conditioning.vectors(cond_vectors)
+                layer_cond = (
+                    layer.loop_conditioning.vectors(cond_vectors)
+                    if _decode_plan is None else _decode_plan.layers[loop_idx, layer_idx]
+                )
                 x = layer(
                     x,
                     cache=cache,
@@ -382,13 +417,15 @@ class Dory2Model(nn.Module):
             )
             state = torch.where(active.unsqueeze(-1), new_state, state)
 
-        output_cond_vectors = self._gather_condition_rows(
-            condition_table, output_rows
-        )
+        if _decode_plan is None:
+            output_cond_vectors = self._gather_condition_rows(condition_table, output_rows)
         x = state
         for layer_idx in self.config.output_layer_indices:
             layer = self.layers[layer_idx]
-            layer_cond = layer.loop_conditioning.vectors(output_cond_vectors)
+            layer_cond = (
+                layer.loop_conditioning.vectors(output_cond_vectors)
+                if _decode_plan is None else _decode_plan.layers[0, layer_idx]
+            )
             x = layer(
                 x,
                 cache=cache,
@@ -458,6 +495,8 @@ class Dory2ForCausalLM(Dory2GenerationMixin, nn.Module):
         loop_counts=None,
         num_loops: Optional[int] = None,
         return_dict: Optional[bool] = None,
+        _logit_positions: Optional[torch.Tensor] = None,
+        _decode_plan: Optional[_DecodePlan] = None,
         **kwargs: Any,
     ):
         if return_dict is None:
@@ -474,9 +513,15 @@ class Dory2ForCausalLM(Dory2GenerationMixin, nn.Module):
             loop_counts=loop_counts,
             num_loops=num_loops,
             return_dict=True,
+            _decode_plan=_decode_plan,
         )
         hidden_states = model_output.last_hidden_state
-        logits = self.lm_head(hidden_states)
+        projected = hidden_states
+        if _logit_positions is not None and labels is None:
+            # Only generate() requests this. Keep full logits for training.
+            rows = torch.arange(hidden_states.size(0), device=hidden_states.device)
+            projected = hidden_states[rows, _logit_positions.to(rows.device)].unsqueeze(1)
+        logits = self.lm_head(projected)
         loss = None
         if labels is not None:
             if not isinstance(labels, torch.Tensor):

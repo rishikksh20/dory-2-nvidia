@@ -11,7 +11,7 @@ _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from src import Dory2Config, Dory2ForCausalLM
+from src import Dory2Config, Dory2ForCausalLM, load_for_generation, resolve_dtype
 
 
 def build_tiny_config() -> Dory2Config:
@@ -83,6 +83,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--loop-counts", default=None)
     parser.add_argument("--device", default=None)
     parser.add_argument("--dtype", default=None)
+    placement = parser.add_mutually_exclusive_group()
+    placement.add_argument(
+        "--packed-nvfp4", action="store_true",
+        help="Keep large NVFP4 projections packed on CUDA (requires Triton).",
+    )
+    placement.add_argument(
+        "--cpu-mlp-layers", type=int, metavar="N",
+        help="Keep the embedding, output head and N input MLPs on CPU. Run the rest on CUDA.",
+    )
+    parser.add_argument(
+        "--chat", action="store_true", help="Apply the non-thinking Dory chat template.",
+    )
     parser.add_argument("--temperature", type=float, default=1.0)
     parser.add_argument("--top-k", type=int, default=None)
     parser.add_argument("--top-p", type=float, default=None)
@@ -92,29 +104,63 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+@torch.inference_mode()
 def main() -> None:
-    args = build_parser().parse_args()
+    parser = build_parser()
+    args = parser.parse_args()
+    optimized = args.packed_nvfp4 or args.cpu_mlp_layers is not None
+    if (optimized or args.chat) and args.model is None:
+        parser.error("Generation placement and chat options require --model")
     tokenizer = None
     if args.model is not None:
-        model = Dory2ForCausalLM.from_pretrained(
-            args.model,
-            device=args.device,
-            dtype=args.dtype,
-            local_files_only=args.local_files_only,
-        )
-        try:
-            from transformers import AutoTokenizer
-
-            tokenizer = AutoTokenizer.from_pretrained(
-                args.model,
+        if optimized:
+            if resolve_dtype(args.dtype) not in (None, torch.bfloat16):
+                parser.error("Optimized placement requires BF16")
+            model = load_for_generation(
+                args.model, device=args.device or "cuda",
+                packed_nvfp4=args.packed_nvfp4,
+                cpu_mlp_layers=args.cpu_mlp_layers,
                 local_files_only=args.local_files_only,
             )
-        except Exception:
-            tokenizer = None
+        else:
+            model = Dory2ForCausalLM.from_pretrained(
+                args.model,
+                device=args.device,
+                dtype=args.dtype,
+                local_files_only=args.local_files_only,
+            )
+        if args.chat:
+            # Load the supplied tokenizer directly. Some Transformers versions
+            # reject Dory's custom layer types when resolving AutoTokenizer.
+            from transformers import PreTrainedTokenizerFast
+
+            tokenizer = PreTrainedTokenizerFast.from_pretrained(
+                args.model,
+                local_files_only=args.local_files_only,
+                fix_mistral_regex=False,
+            )
+        else:
+            try:
+                from transformers import AutoTokenizer
+
+                tokenizer = AutoTokenizer.from_pretrained(
+                    args.model,
+                    local_files_only=args.local_files_only,
+                )
+            except Exception:
+                tokenizer = None
     else:
         torch.manual_seed(0)
         model = Dory2ForCausalLM(build_tiny_config()).eval()
-    if tokenizer is not None:
+    if args.chat:
+        input_ids = tokenizer.apply_chat_template(
+            [{"role": "user", "content": args.prompt}],
+            enable_thinking=False,
+            add_generation_prompt=True,
+            return_tensors="pt",
+            return_dict=True,
+        )["input_ids"]
+    elif tokenizer is not None:
         encoded = tokenizer(args.prompt, return_tensors="pt")
         input_ids = encoded["input_ids"]
     else:
@@ -135,7 +181,8 @@ def main() -> None:
         output = output.unsqueeze(0)
     print("generated token ids:", output[0].tolist())
     if tokenizer is not None:
-        print(tokenizer.decode(output[0], skip_special_tokens=True))
+        start = input_ids.size(-1) if args.chat else 0
+        print(tokenizer.decode(output[0, start:], skip_special_tokens=True))
 
 
 if __name__ == "__main__":

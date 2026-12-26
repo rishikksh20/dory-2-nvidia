@@ -43,6 +43,7 @@ from .modeling_dory2 import (
     Dory2ForCausalLM,
     Dory2Model,
 )
+from .inference import load_for_generation
 from .weights import (
     from_pretrained,
     load_weights,
@@ -86,6 +87,7 @@ __all__ = [
     "build_loop_condition_specs",
     "causal_sdpa",
     "from_pretrained",
+    "load_for_generation",
     "load_weights",
     "loop_table_offset",
     "loop_table_row",
