@@ -1,4 +1,4 @@
-# Dory 2.0
+# Dory 2.0 4B: A Looped Language Model That Teaches Itself
 
 A PyTorch implementation of NVIDIA’s 4B looped language model. It combines Gated DeltaProduct layers with attention and reuses the same 24-layer block up to four times per token.
 
